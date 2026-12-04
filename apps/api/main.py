@@ -93,3 +93,70 @@ def preview(url: str = Query(max_length=2048), scope: str = "auto"):
     if not videos:
         raise HTTPException(404, "No playable videos found.")
     return {"id": playlist if use_list else video, "title": title or videos[0]["title"], "videos": videos, "unavailable": len(ids)-len(videos)}
+
+# A private device key grants access to one desk. Only its digest is stored.
+from hashlib import sha256
+from pathlib import Path
+import secrets
+import sqlite3
+from fastapi import Header
+from pydantic import BaseModel, Field
+
+
+class DeviceSnapshot(BaseModel):
+    desk: dict
+    revision: int = Field(ge=0)
+
+
+def device_db():
+    location = Path(os.getenv("DESK_DB", "data/desks.sqlite3"))
+    location.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(location)
+    db.execute("CREATE TABLE IF NOT EXISTS desks (id TEXT PRIMARY KEY, revision INTEGER, body TEXT)")
+    return db
+
+
+def snapshot_body(snapshot):
+    body = json.dumps(snapshot.desk, ensure_ascii=False)
+    if len(body.encode()) > 2_000_000:
+        raise HTTPException(413, "Desk exceeds the sync limit.")
+    course = snapshot.desk.get("course", {})
+    videos = course.get("videos", []) if isinstance(course, dict) else []
+    index = snapshot.desk.get("index")
+    if not isinstance(index, int) or not isinstance(videos, list) or not 0 <= index < len(videos):
+        raise HTTPException(422, "Invalid desk.")
+    return body
+
+
+def key_id(authorization: str):
+    scheme, _, key = authorization.partition(" ")
+    if scheme != "Bearer" or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+        raise HTTPException(401, "Invalid device key.")
+    return sha256(key.encode()).hexdigest()
+
+
+@app.post("/api/v1/device-desk", status_code=201)
+def create_device_desk(snapshot: DeviceSnapshot):
+    key = secrets.token_urlsafe(32)
+    with device_db() as db:
+        db.execute("INSERT INTO desks VALUES (?, 1, ?)", (key_id("Bearer " + key), snapshot_body(snapshot)))
+    return {"key": key, "revision": 1}
+
+
+@app.get("/api/v1/device-desk")
+def read_device_desk(authorization: str = Header(default="")):
+    with device_db() as db:
+        row = db.execute("SELECT revision, body FROM desks WHERE id=?", (key_id(authorization),)).fetchone()
+    if not row:
+        raise HTTPException(404, "Desk not found.")
+    return {"revision": row[0], "desk": json.loads(row[1])}
+
+
+@app.put("/api/v1/device-desk")
+def update_device_desk(snapshot: DeviceSnapshot, authorization: str = Header(default="")):
+    with device_db() as db:
+        result = db.execute("UPDATE desks SET revision=revision+1, body=? WHERE id=? AND revision=?",
+                            (snapshot_body(snapshot), key_id(authorization), snapshot.revision))
+        if result.rowcount != 1:
+            raise HTTPException(409, "A newer copy exists or the key is invalid. Your local desk is preserved.")
+    return {"revision": snapshot.revision + 1}
